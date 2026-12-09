@@ -9,12 +9,13 @@ class Self_attention(torch.nn.Module):
         self.virtual_q = torch.nn.Parameter(torch.full((1, 4), 0.1))
         self.regressor = torch.nn.Linear(4, 1)
 
-    def forward(self,x,edge_index,contact_edge_index,contact_edge_attr,node_xyz):
+    def forward(self,graph):
+        x = graph.x
         Q = self.Q_proj(x)
         K = self.K_proj(x)
         V = self.V_proj(x)
         scores = (Q @ K.T) / (K.shape[1] ** 0.5)
-        src, dst = edge_index
+        src, dst = graph.edge_index
         allowed = torch.eye(x.shape[0], dtype=torch.bool, device=x.device)
         allowed[dst, src] = True
         scores_mask = scores.masked_fill(~allowed, float("-inf"))
@@ -36,21 +37,21 @@ class Self_attention(torch.nn.Module):
         outs_two_step = weights_two_step @ V
 
         #三维距离编码:通过高斯函数，将原本不连续的距离转化为连续矩阵
-        distances = contact_edge_attr
-        centers = distances.new_tensor([2., 3., 4., 5.])
+        pos = graph.pos
+        delta = pos[:, None, :] - pos[None, :, :]
+        distance_dij = torch.linalg.norm(delta, dim=-1)
+        centers = distance_dij.new_tensor([2., 3., 4., 5.])
+        distances = distance_dij[:,:,None]
         delta = distances - centers
         gaussian = torch.exp(-delta.square())
-        distance_bias = self.distance_proj(gaussian)  # 执行多次采取上述执行后的初始化参数，只要上边不重复执行就不会初始化信息
-        scores_with_distance = scores_two_step.clone()
-        contact_src, contact_dst = contact_edge_index
-        scores_with_distance[contact_src, contact_dst] += distance_bias.squeeze(-1)
-        scores_with_distance[contact_dst, contact_src] += distance_bias.squeeze(-1)
+        distance_bias = self.distance_proj(gaussian).squeeze(-1)  # 执行多次采取上述执行后的初始化参数，只要上边不重复执行就不会初始化信息
+        scores_with_distance = scores_two_step + distance_bias
         scores_with_distance_mask = scores_with_distance.masked_fill(~allowed_up_to_two, float("-inf"))
         weight_distance = torch.softmax(scores_with_distance_mask, dim=1)
         out_distance = weight_distance @ V
 
         ##将角度编码加入注意力分数中
-        xyz = node_xyz
+        xyz = graph.pos
         angle_feature = torch.zeros_like(scores_with_distance)
         for a, c in two_hop.nonzero():
             middle_atoms = (adj[a, :] & adj[:, c]).nonzero(as_tuple=True)[0]
